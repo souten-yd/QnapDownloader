@@ -75,7 +75,7 @@ const DISPLAY_CHIP_TITLE = {reader: "リーダー", mirror: "ミラー", tiles: 
 // v0.1.60: this file's own version. The Hub's version (from /api/state) is compared with it: a shell cache that is
 // older than the Hub (the app was updated while the home-screen app was closed) is dropped and the page reloaded.
 // tests/test_web_shell.py checks that it equals webapp.VERSION.
-const APP_VERSION = "0.1.75";
+const APP_VERSION = "0.1.76";
 const PT_DISPLAY_LABEL = "パススルー";      // v0.1.57: not a NAS-browser display, so not in RB_DISPLAY_LABELS
 const RB_PERF_WINDOW_MS = 5000;
 const RB_STREAM_FIRST_MS = 5000;     // MJPEG as the last stream (v0.1.68: after WebSocket and SSE): first picture within this, else polling
@@ -9703,7 +9703,7 @@ function engineSetupConfirm(mode) {
   return confirm("JD2エンジンの初期設定を開始します（QTS直接実行）。\n\n" +
     "取得元（公式の固定URL・SHA-256検証つき）:\n" +
     "・Java 21 JRE（Eclipse Temurin 21.0.13+9）github.com/adoptium 約52MB\n" +
-    "・JDownloader.jar（公式インストーラ）installer.jdownloader.org 約5MB\n\n" +
+    "・JDownloader.jar（公式インストーラ）installer.jdownloader.org（サイズは公式更新により変動）\n\n" +
     "配置先: Hubの永続データ領域の engine/ フォルダ（QPKGには同梱しません）\n" +
     "空き容量400MB以上が必要です。取得後、JD2が公式アップデートを自己適用するため時間がかかります。\n" +
     "ダウンロードは自動開始しません。既存のDocker版JD2には触れません。\n\nよろしいですか？");
