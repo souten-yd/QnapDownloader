@@ -173,6 +173,7 @@ class EngineManager:
         # Single owner of engine lifecycle transitions (not status reads).
         self._lifecycle = threading.RLock()
         self._setup_supervise = False
+        self._setup_cancel = threading.Event()
         self._packagizer_checked = False   # Packagizer folder rules checked for this engine run
         self._ring = deque(maxlen=RING_LINES)
         self._ring_lock = threading.Lock()
@@ -555,6 +556,12 @@ class EngineManager:
 
     # ----------------------------------------------------------- process ctl
     def _launch_process(self):
+        with self._lifecycle:
+            if self._setup_active and self._setup_cancel.is_set():
+                raise SetupFailure("初期設定が中止されました")
+            return self._launch_process_locked()
+
+    def _launch_process_locked(self):
         if self.mode == MODE_CONTAINER:
             return self._launch_container()
         self._guard_single_writer_native()
@@ -603,8 +610,14 @@ class EngineManager:
     def _launch_container(self):
         if self._pid is not None and self._alive():
             raise EngineError("内蔵エンジンが稼働中です。停止してから起動してください")
-        if self._container_alive(force=True):
-            raise EngineError("エンジンはすでに起動しています")
+        # Fresh, fail-closed inspect: do not remove a running container on
+        # the basis of the status cache or an unknown Docker state.
+        try:
+            existing = self.runtime.container_state(container_runtime.JD2_NAME)
+        except container_runtime.ContainerError as error:
+            raise EngineError(str(error)) from None
+        if existing["exists"] and (not existing["managed"] or existing["running"]):
+            raise EngineError("Hub管理外または稼働中の同名コンテナには触れません")
         if not self.jar.is_file():
             raise EngineError("エンジンが導入されていません。初期設定を実行してください")
         folder = self.store.settings().get("download_dir")
@@ -632,19 +645,19 @@ class EngineManager:
         self.log("[hub] JD2コンテナを起動しました (%s, 保存先 %s -> /downloads)" % (
             container_runtime.JD2_NAME, mounted))
 
-    def _log_container_exit(self):
+    def _log_container_exit(self, include_running=False):
         if self.mode != MODE_CONTAINER:
             return None
         try:
             info = self.runtime.container_state(container_runtime.JD2_NAME)
-            if not info["exists"] or not info["managed"] or info["running"]:
+            if not info["exists"] or not info["managed"] or (info["running"] and not include_running):
                 return None
             code = info.get("exit_code")
             detail = "exit=%s / OOM=%s / state=%s" % (
                 code, info.get("oom", False), info.get("status"))
             if info.get("error"):
                 detail += " / " + scrub(info["error"])
-            self.log("[hub] JD2終了診断: " + detail)
+            self.log("[hub] JD2起動診断: " + detail)
             try:
                 for line in self.runtime.logs_tail(container_runtime.JD2_NAME).splitlines()[-25:]:
                     self.log("[jd2] " + scrub(re.sub(r"(https?://[^\s?#]+)\?[^\s]+", r"\1?***", line)))
@@ -784,6 +797,10 @@ class EngineManager:
 
     def _terminate(self, term_wait=TERM_WAIT, kill_wait=KILL_WAIT):
         """SIGTERM, wait, SIGKILL; each signal only after identity re-check."""
+        with self._lifecycle:
+            return self._terminate_locked(term_wait, kill_wait)
+
+    def _terminate_locked(self, term_wait, kill_wait):
         with self._lock:
             pid, ticks, popen = self._pid, self._ticks, self._popen
         if pid is None:
@@ -861,7 +878,7 @@ class EngineManager:
     def stop(self):
         with self._lifecycle:
             if self._setup_active:
-                raise EngineError("初期設定の実行中です")
+                self._setup_cancel.set()
             result = self._stop_locked()
         return {"stopped": True, "signalled": result}
 
@@ -1121,6 +1138,7 @@ class EngineManager:
             self._stop_evt.set()
             self._restart_times.clear()
             self._setup_supervise = False
+            self._setup_cancel.clear()
             with self._lock:
                 self._setup_active = True
                 self._setup_mode = mode
@@ -1145,7 +1163,7 @@ class EngineManager:
                 with self._lock:
                     self._setup_active = False
                     self._setup_mode = None
-                if success and self._setup_supervise:
+                if success and self._setup_supervise and not self._setup_cancel.is_set():
                     self._begin_supervision()
 
     def _execute_setup(self):
@@ -1169,10 +1187,14 @@ class EngineManager:
         try:
             for sid, function in steps:
                 current = sid
+                if self._setup_cancel.is_set():
+                    raise SetupFailure("初期設定が中止されました")
                 self._step(sid, "running")
                 status, detail = function()
                 self._step(sid, status, detail)
             current = "done"
+            if self._setup_cancel.is_set():
+                raise SetupFailure("初期設定が中止されました")
             self._step("done", "running")
             if self.installed:
                 self._update_state(setup_complete=True, mode=mode)
@@ -1416,15 +1438,17 @@ class EngineManager:
                     updating = adapter.is_update_available()
                 except jd2_local.LocalUnavailable:
                     self.log("[hub] 更新確認に失敗しました。更新なしとして続行します")
-                if not updating:
+                if not updating and self._alive():
                     jd2 = dict(self._state.get("jd2") or {})
                     jd2["initialized"] = True
                     self._update_state(jd2=jd2)
                     return "done", "%d回目の起動で安定しました" % run
-                adapter.restart_and_update()
-                while self._now() < deadline and self._alive():
-                    self._sleep(2.0)
+                if updating:
+                    adapter.restart_and_update()
+                    while self._now() < deadline and self._alive():
+                        self._sleep(2.0)
             if self._alive():
+                self._log_container_exit(include_running=True)
                 self._terminate()
                 raise SetupFailure("JD2の起動または更新が時間内に完了しませんでした。ログを確認してください")
             else:
