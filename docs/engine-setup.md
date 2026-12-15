@@ -4,16 +4,16 @@
 
 ## 決定事項（2026-11-02）
 - **MyJDownloader連携は削除する**（利用者の指示）。JD2との通信はNAS内ローカル接続のみ。
-- **JD2本体とJavaはQPKGに同梱しない。** 管理画面の「初期設定を開始」を管理者が押したときだけ、固定URLの公式配布物を取得し、固定SHA-256で検証して永続データ領域へ配置する。これにより再配布許諾の問題を避ける。
+- **JD2本体とJavaはQPKGに同梱しない。** 管理画面の「初期設定を開始」を管理者が押したときだけ、固定URLの公式配布物を取得し、Javaは固定SHA-256、JD2は公式公表のサイズ・SHA-256で検証して永続データ領域へ配置する。これにより再配布許諾の問題を避ける。
 - 既存の外部Docker版JD2には一切触れない（停止・設定変更・ファイル参照なし）。
 
 ## 取得するコンポーネント（`engine_components.py` に固定）
 | 名前 | 取得元 | 検証 |
 |---|---|---|
 | Java 21 JRE（Eclipse Temurin 21.0.13+9, x64 Linux） | `https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jre_x64_linux_hotspot_21.0.13_9.tar.gz` | SHA-256 `a535a1df9c6284d9618872984e026ae0352d1f7e9e0605425c0e6114f47351dd`, 52,181,297 bytes（2026-11-02に取得・照合済み） |
-| JDownloader.jar（公式インストーラ） | `https://installer.jdownloader.org/JDownloader.jar` | SHA-256 `388a1d028e65cbc63933a778ddbc9267c14e7e7858389ce31a10be7308adeb40`, 5,189,769 bytes（公式NAS導入手順の掲載値） |
+| JDownloader.jar（公式インストーラ） | `https://installer.jdownloader.org/JDownloader.jar` | SHA-256 `b288c25b308e29aa203a8b1ccd5ae50ab00752a628d86c79087864aaf7d33a0d`, 5,318,309 bytes（2026-11-30の公式NAS導入手順の掲載値。初期ピン） |
 
-- ハッシュ不一致・サイズ超過・HTTPS以外へのリダイレクトは失敗とし、配置しない。公式側が更新されて不一致になった場合は「公式の値と一致しません。QnapDownloaderの更新を待ってください」と表示する（ピン値はHubのリリースで更新）。
+- Javaの固定サイズ・SHA-256は変更しない。JD2の初期ピンと配布物が不一致の場合は、固定の[公式NAS導入手順](https://support.jdownloader.org/en/knowledgebase/article/install-jdownloader-on-nas-and-embedded-devices)をTLS検証付きHTTPSで取得し、一意のサイズとSHA-256を抽出して再取得する。公式ページの上限2MiB、JD2本体の上限64MiB、メタデータ再取得は最大2回。取得元不一致・曖昧な検証情報・サイズ/ハッシュ不一致時には配置せず中止する。初期ピンと一致すれば従来通り公式ページに依存しない。取得済みインストーラーは検証後のハッシュとサイズをstateに記録し、中断後は一致する場合のみ再利用する。動的検証情報の信頼根拠は公式サポートサイトのHTTPSであり、GPG署名検証は未実装。
 - JD2本体のその後の更新はJD2自身の公式アップデータ（署名検証つき）に任せる。Hub QPKGの更新とは独立。
 
 ## 配置（永続データ領域 `DOWNLOADER_DATA_DIR` 配下）

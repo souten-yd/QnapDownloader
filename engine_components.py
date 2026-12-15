@@ -1,12 +1,14 @@
-"""Pinned engine components (Java + JDownloader installer) and secure fetch.
+"""Engine components (pinned Java + refreshable JDownloader installer) and secure fetch.
 
 Nothing here is bundled in the QPKG. The administrator-initiated setup
-downloads the pinned official artifacts, verifies SHA-256 and size, and only
+downloads official artifacts, verifies SHA-256 and size, and only
 then places them in the persistent data area. See docs/engine-setup.md.
 
 Stdlib only; Python 3.8 compatible. All network/IO is injectable for tests.
 """
 import hashlib
+from html.parser import HTMLParser
+import re
 import os
 import posixpath
 import shutil
@@ -32,8 +34,9 @@ COMPONENTS = {
         "label": "JDownloader.jar (official installer)",
         "version": "installer",
         "url": "https://installer.jdownloader.org/JDownloader.jar",
-        "sha256": "388a1d028e65cbc63933a778ddbc9267c14e7e7858389ce31a10be7308adeb40",
-        "size": 5189769,
+        "sha256": "b288c25b308e29aa203a8b1ccd5ae50ab00752a628d86c79087864aaf7d33a0d",
+        "size": 5318309,
+        "refresh_official_metadata": True,
         "filename": "JDownloader.jar",
     },
 }
@@ -43,12 +46,20 @@ CHUNK = 64 * 1024
 MAX_TAR_MEMBERS = 20000
 MAX_TAR_TOTAL = 600 * 1024 * 1024
 MAX_REDIRECTS = 5
+JD2_METADATA_URL = "https://support.jdownloader.org/en/knowledgebase/article/install-jdownloader-on-nas-and-embedded-devices"
+JD2_INSTALLER_URL = "https://installer.jdownloader.org/JDownloader.jar"
+JD2_MAX_BYTES = 64 * 1024 * 1024
+JD2_METADATA_MAX_BYTES = 2 * 1024 * 1024
 
 HASH_MISMATCH_MESSAGE = "公式の値と一致しません。QnapDownloaderの更新を待ってください"
 
 
 class DownloadError(RuntimeError):
     pass
+
+
+class ArtifactMismatch(DownloadError):
+    """The bytes do not match the independently obtained expected metadata."""
 
 
 class ExtractError(RuntimeError):
@@ -96,8 +107,91 @@ def _remove(path):
         pass
 
 
+class _MetadataText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.hidden += 1
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.hidden:
+            self.hidden -= 1
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def _jd2_metadata(component, opener, timeout):
+    """Read size and SHA-256 together from the fixed official support article.
+
+    The article is a separate HTTPS origin from the installer. Never trust a
+    size/hash supplied by the installer itself or follow an arbitrary URL.
+    """
+    request = urllib.request.Request(
+        JD2_METADATA_URL, headers={"User-Agent": "QnapDownloader-engine-setup",
+                                  "Cache-Control": "no-cache"})
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            if response.geturl() != JD2_METADATA_URL:
+                raise DownloadError("JD2公式検証情報の取得先が変わりました")
+            data = response.read(JD2_METADATA_MAX_BYTES + 1)
+    except (urllib.error.URLError, OSError, ValueError):
+        raise DownloadError("JD2公式検証情報の取得に失敗しました") from None
+    if len(data) > JD2_METADATA_MAX_BYTES:
+        raise DownloadError("JD2公式検証情報が大きすぎます")
+    parser = _MetadataText()
+    parser.feed(data.decode("utf-8", "replace"))
+    parser.close()
+    matches = re.findall(
+        r"JDownloader\.jar\s*\(\s*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)"
+        r"\s*bytes\s*\|\s*SHA256\s*:\s*([0-9a-f]{64})\s*\)",
+        " ".join(parser.parts), flags=re.IGNORECASE)
+    pairs = {(int(size.replace(".", "").replace(",", "")), sha.lower())
+             for size, sha in matches if len(size) <= 12}
+    if len(pairs) != 1:
+        raise DownloadError("JD2公式検証情報のサイズ・SHA-256を一意に確認できません")
+    size, sha = pairs.pop()
+    if not 0 < size <= JD2_MAX_BYTES:
+        raise DownloadError("JD2公式インストーラーの安全上限（64MiB）を超えています")
+    return dict(component, size=size, sha256=sha)
+
+
 def fetch_verified(component, download_dir, *, opener=None, timeout=30,
                    progress=None, cancelled=None):
+    """Verify the pinned artifact; refresh JD2 metadata only on a mismatch.
+
+    A known pin still works offline from the support article. Never accept
+    mismatching bytes, or apply this refresh policy to Java. Two metadata
+    reads at most cover a release changing while setup is in progress.
+    """
+    opener = opener if opener is not None else default_opener()
+    item = component
+    refresh = (component.get("refresh_official_metadata") is True and
+               component.get("url") == JD2_INSTALLER_URL)
+    for attempt in range(3 if refresh else 1):
+        if cancelled is not None and cancelled():
+            raise DownloadError("中止されました")
+        try:
+            return _fetch_pinned(item, download_dir, opener=opener, timeout=timeout,
+                                 progress=progress, cancelled=cancelled)
+        except ArtifactMismatch as error:
+            if not refresh:
+                raise
+            if attempt == 2:
+                raise DownloadError("JD2公式配布物と検証情報が一致しません。時間をおいて再試行してください") from error
+            updated = _jd2_metadata(component, opener, timeout)
+            if (updated["size"], updated["sha256"]) == (item["size"], item["sha256"]):
+                raise DownloadError("JD2公式配布物と検証情報が一致しません。時間をおいて再試行してください") from error
+            item = updated
+
+
+def _fetch_pinned(component, download_dir, *, opener=None, timeout=30,
+                  progress=None, cancelled=None):
     """Download one pinned component. Returns the verified file path.
 
     Streams into <download_dir>/<filename>.part while hashing, aborts when the
@@ -134,7 +228,7 @@ def fetch_verified(component, download_dir, *, opener=None, timeout=30,
             if headers is not None and headers.get("Content-Length", "").isdigit():
                 length = int(headers.get("Content-Length"))
             if length is not None and length > expected_size:
-                raise DownloadError("想定サイズを超えるため中止しました")
+                raise ArtifactMismatch("想定サイズを超えるため中止しました（期待 %d バイト）" % expected_size)
             fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as output:
                 while True:
@@ -145,7 +239,7 @@ def fetch_verified(component, download_dir, *, opener=None, timeout=30,
                         break
                     total += len(chunk)
                     if total > expected_size:
-                        raise DownloadError("想定サイズを超えるため中止しました")
+                        raise ArtifactMismatch("想定サイズを超えるため中止しました（期待 %d バイト）" % expected_size)
                     digest.update(chunk)
                     output.write(chunk)
                     if progress is not None:
@@ -153,9 +247,9 @@ def fetch_verified(component, download_dir, *, opener=None, timeout=30,
                 output.flush()
                 os.fsync(output.fileno())
         if total != expected_size:
-            raise DownloadError("取得サイズが一致しません")
+            raise ArtifactMismatch("取得サイズが一致しません（期待 %d / 取得 %d バイト）" % (expected_size, total))
         if digest.hexdigest() != expected_hash:
-            raise DownloadError(HASH_MISMATCH_MESSAGE)
+            raise ArtifactMismatch(HASH_MISMATCH_MESSAGE)
         os.replace(part, final)
         return final
     except BaseException:

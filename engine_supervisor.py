@@ -1307,16 +1307,29 @@ class EngineManager:
         if jd2.get("initialized") and self.jar.is_file():
             return "skipped", "初回起動済みのためスキップしました"
         self.jd2_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.jar.is_file() and components.file_sha256(self.jar) == item["sha256"]:
-            self._update_state(jd2={"placed": True, "initialized": False})
-            return "skipped", "検証済みのJDownloader.jarがあるためスキップしました"
+        # The installer may have been refreshed from the official metadata on
+        # a prior attempt. Reuse only a file matching a known pin or the digest
+        # recorded after our verified placement (not merely a present jar).
+        if self.jar.is_file():
+            actual = components.file_sha256(self.jar)
+            recorded = (jd2.get("placed") is True and
+                        jd2.get("installer_sha256") == actual and
+                        jd2.get("installer_size") == self.jar.stat().st_size)
+            if actual == item["sha256"] or recorded:
+                self._update_state(jd2={"placed": True, "initialized": False,
+                                        "installer_sha256": actual,
+                                        "installer_size": self.jar.stat().st_size})
+                return "skipped", "検証済みのJDownloader.jarがあるためスキップしました"
         archive = self._verified_file("jd2")
         if archive is None:
             components.check_disk_free(self.engine_dir, usage=self._disk_usage)
             self.download_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             archive = self._fetch("jd2")
+        actual = components.file_sha256(archive)
+        actual_size = os.stat(archive).st_size
         os.replace(str(archive), str(self.jar))
-        self._update_state(jd2={"placed": True, "initialized": False})
+        self._update_state(jd2={"placed": True, "initialized": False,
+                                "installer_sha256": actual, "installer_size": actual_size})
         return "done", "SHA-256とサイズを検証して配置しました"
 
     def _s_api_config(self):
