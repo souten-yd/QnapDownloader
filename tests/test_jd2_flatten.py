@@ -420,11 +420,12 @@ class EngineSweepTests(unittest.TestCase):
         manager._now = lambda: clock[0]
         manager._ready = True
 
-        def wait_exit(timeout):
+        def wait_exit(timeout, stop):
+            self.assertIs(stop, manager._stop_evt)
             clock[0] += 20.0
             loops[0] += 1
             if loops[0] >= 10:
-                manager._stop_evt.set()
+                stop.set()
             return False
         manager._wait_exit = wait_exit
         with unittest.mock.patch.object(manager, "_alive", return_value=True), \
