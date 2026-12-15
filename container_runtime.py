@@ -187,6 +187,17 @@ def prepare_data_owner(jd2_dir, *, euid=None, stat=os.stat, lstat=os.lstat, lcho
                         lchown(target, uid, gid)
                 except OSError:
                     raise ContainerError("JD2のデータフォルダの所有者を変更できません") from None
+    # The Hub downloads replacement JARs as root (0600). Even if the
+    # directory was already migrated to a non-root user, hand over that
+    # newly placed file; never follow a symlink or chown foreign files.
+    jar = os.path.join(jd2_dir, "JDownloader.jar")
+    if euid == 0 and os.path.isfile(jar) and not os.path.islink(jar):
+        try:
+            current = lstat(jar)
+            if current.st_uid == 0:
+                lchown(jar, uid, gid)
+        except OSError:
+            raise ContainerError("JD2インストーラーの所有者を変更できません") from None
     return uid, gid
 
 
@@ -412,7 +423,8 @@ class Runtime:
             "--network", JD2_NET,
             "--restart", "no",
             "--read-only",
-            "--log-driver", "none",
+            "--log-driver", "json-file", "--log-opt", "max-size=256k",
+            "--log-opt", "max-file=1", "--log-opt", "compress=false",
             "--memory", JD2_MEMORY, "--memory-swap", JD2_MEMORY,
             "--pids-limit", JD2_PIDS,
             "--cap-drop", "ALL",
@@ -471,6 +483,18 @@ class Runtime:
             return False
         result = self._docker(["rm", "-f", name], 60)
         if result.returncode != 0:
+            if name == JD2_NAME and "removal" in self._tail(result).lower() and "in progress" in self._tail(result).lower():
+                # Docker may still be completing an earlier removal. Do not
+                # remove again by name: a new container could have appeared.
+                for _ in range(10):
+                    time.sleep(0.5)
+                    remaining = self._require_ours(name)
+                    if remaining is None:
+                        return True
+                    if remaining["id"] != info["id"]:
+                        raise ContainerError("削除待機中にコンテナが入れ替わったため中止しました")
+            elif name == JD2_NAME and _not_found(result) and self._inspect(name) is None:
+                return True
             raise ContainerError("コンテナを削除できません: " + self._tail(result))
         return True
 
@@ -660,14 +684,13 @@ class Runtime:
         return (result.stdout or "").strip()[:80]
 
     def logs_tail(self, name):
-        """Sanitized last lines of our own labelled browser container's logs.
+        """Sanitized last lines of our own labelled container's logs.
 
-        Fixed operation: only the browser container name, only when the
+        Fixed operation: only the two known container names, only when the
         container carries the Hub label. Control characters are removed and the
         result is capped at BROWSER_LOG_CHARS (the end is kept).
         """
-        if name != BROWSER_NAME:
-            raise ContainerError("許可されていないコンテナ名です")
+        self._check_name(name)
         info = self._inspect(name)
         if info is None:
             raise ContainerError("コンテナがありません")

@@ -225,12 +225,25 @@ class ContainerSetupTests(ContainerBase):
         self.assertFalse([c for c in self.fake.docker_calls() if c[0] == "stop"])
         self.assertFalse(manager.installed)
 
+    def test_nonzero_exit_stops_first_run_with_diagnostics(self):
+        self.fake.run_exits = 1
+        self.fake.container_logs = "Error: Unable to access jarfile /jd2/JDownloader.jar"
+        manager = self.manager()
+        manager.run_setup()
+        self.assertEqual(self.statuses(manager)["first_run"], "failed")
+        self.assertIn("exit=1", manager.status()["error"])
+        self.assertTrue(any("Unable to access jarfile" in line for line in manager.log_lines()))
+        self.assertEqual(len([c for c in self.fake.docker_calls() if c[0] == "run"]), 1)
+        self.assertIsNone(manager._supervisor)
+        self.assertNotIn(cr.JD2_NAME, self.fake.containers)
+
     def test_failed_setup_stops_our_container(self):
         manager = self.manager()
         manager.adapter = FakeAdapter(self.fake)
         with patch.object(es.jd2_policy, "build_preview", side_effect=jd2_local.LocalUnavailable("x")):
             manager.run_setup()
         self.assertEqual(self.statuses(manager)["preset"], "failed")
+        self.assertIsNone(manager._supervisor)
         self.assertNotIn(cr.JD2_NAME, self.fake.containers)   # stopped and removed
         self.assertIn(["stop", "-t", "30", cr.JD2_NAME], self.fake.docker_calls())
 
@@ -477,6 +490,31 @@ class LifecycleTests(ContainerBase):
         self.assertIn("jdownloader2", self.fake.containers)
         self.assertTrue(self.fake.containers["jdownloader2"]["running"])
         self.assertEqual(manager.phase(), "stopped")
+
+    def test_start_creates_new_supervisor_generation_without_reviving_old(self):
+        manager = self.manager()
+        self.setup_ok(manager)
+        old_stop = manager._stop_evt
+        manager.stop()
+        manager.start()
+        self.assertTrue(old_stop.is_set())
+        self.assertIsNot(manager._stop_evt, old_stop)
+        self.assertFalse(manager._stop_evt.is_set())
+
+    def test_setup_invalidates_supervisor_while_engine_is_down(self):
+        manager = self.manager()
+        self.setup_ok(manager)
+        old_stop = manager._stop_evt
+        self.fake.crash(cr.JD2_NAME, code=1)
+        manager._forget_container()
+        manager._begin_setup("container")
+        self.assertTrue(old_stop.is_set())
+        self.assertFalse(manager._want_running)
+        self.assertTrue(manager._setup_active)
+        self.assertEqual(len([c for c in self.fake.docker_calls() if c[0] == "run"]), 1)
+        manager.stop()
+        with self.assertRaises(es.SetupFailure):
+            manager._launch_process()
 
     def test_start_after_stop_and_startup_adoption(self):
         manager = self.manager()
