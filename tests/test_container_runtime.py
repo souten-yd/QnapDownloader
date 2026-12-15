@@ -177,7 +177,9 @@ class RunCommandTests(RuntimeBase):
         self.assertEqual(run, [
             "run", "-d", "--name", "qnapdl-jd2", "--label", "org.qnapdownloader.managed=1",
             "--network", "qnapdl-jd2-net", "--restart", "no", "--read-only",
-            "--log-driver", "none", "--memory", "1g", "--memory-swap", "1g",
+            "--log-driver", "json-file", "--log-opt", "max-size=256k",
+            "--log-opt", "max-file=1", "--log-opt", "compress=false",
+            "--memory", "1g", "--memory-swap", "1g",
             "--pids-limit", "512", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--user", "1000:1000", "--workdir", "/jd2",
             "--env", "HOME=/jd2", "--env", "LANG=C.UTF-8",
@@ -293,6 +295,19 @@ class ForeignContainerTests(RuntimeBase):
         with self.assertRaises(cr.ContainerError):
             self.rt.remove(cr.JD2_NAME)
 
+    def test_jd2_removal_in_progress_waits_for_absence_without_second_rm(self):
+        from unittest.mock import patch
+        self.rt.run_jd2(str(self.jd2), str(self.dl), 1000, 1000)
+        original = self.rt._docker
+        def docker(args, timeout=30):
+            if args[:2] == ["rm", "-f"]:
+                self.fake.containers.pop(cr.JD2_NAME)
+                return self.fake.result(1, "", "removal of container qnapdl-jd2 is already in progress")
+            return original(args, timeout)
+        with patch.object(self.rt, "_docker", side_effect=docker) as calls, patch.object(cr.time, "sleep"):
+            self.assertTrue(self.rt.remove(cr.JD2_NAME))
+            self.assertEqual(sum(c.args[0][:2] == ["rm", "-f"] for c in calls.call_args_list), 1)
+
     def test_stop_graceful_then_remove(self):
         self.rt.run_jd2(str(self.jd2), str(self.dl), 1000, 1000)
         self.assertTrue(self.rt.stop(cr.JD2_NAME))
@@ -358,6 +373,18 @@ class OwnerTests(unittest.TestCase):
             self.assertIn(str(base / "link"), paths)   # the link itself, never its target
             self.assertTrue(all(p.startswith(str(base)) for p in paths))
             self.assertTrue(all((u, g) == (1000, 1000) for _, u, g in changed))
+
+    def test_replaced_root_owned_jar_in_migrated_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            jar = Path(temp) / "JDownloader.jar"
+            jar.write_bytes(b"jar")
+            changed = []
+            owner = SimpleNamespace(st_uid=1026, st_gid=100)
+            self.assertEqual(cr.prepare_data_owner(
+                temp, euid=0, stat=lambda p: owner,
+                lstat=lambda p: SimpleNamespace(st_uid=0, st_gid=0),
+                lchown=lambda p, u, g: changed.append((p, u, g))), (1026, 100))
+            self.assertEqual(changed, [(str(jar), 1026, 100)])
 
     def test_non_root_owner_is_used_and_root_container_refused(self):
         owner = SimpleNamespace(st_uid=1026, st_gid=100)
@@ -475,13 +502,14 @@ class BrowserRuntimeTests(RuntimeBase):
             "--tmpfs", "/profile:rw,nosuid,nodev,size=512m,uid=1000,gid=1000,mode=0700",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777", tag])
 
-    def test_selftest_keeps_log_driver_none_and_jd2_is_unchanged(self):
+    def test_selftest_keeps_log_driver_none_and_jd2_has_bounded_logs(self):
         args = self.rt.browser_selftest_args("qnapdl-browser:0123456789ab")
         self.assertEqual(args[args.index("--log-driver") + 1], "none")
         self.assertNotIn("--log-opt", args)
         jd2 = self.rt.jd2_run_args("/a/jd2", "/a/dl", 1000, 1000)
-        self.assertEqual(jd2[jd2.index("--log-driver") + 1], "none")
-        self.assertNotIn("--log-opt", jd2)
+        self.assertEqual(jd2[jd2.index("--log-driver") + 1], "json-file")
+        self.assertIn("max-size=256k", jd2)
+        self.assertIn("max-file=1", jd2)
 
     def test_exit_code_messages(self):
         self.assertEqual(set(cr.BROWSER_EXIT_MESSAGES), {70, 71, 72, 73})
@@ -505,6 +533,14 @@ class BrowserRuntimeTests(RuntimeBase):
             self.rt.logs_tail("qnapdl-jd2")
         with self.assertRaises(cr.ContainerError):
             self.rt.logs_tail("other")
+
+    def test_jd2_logs_are_read_only_for_owned_container(self):
+        self.rt.run_jd2(str(self.jd2), str(self.dl), 1000, 1000)
+        self.fake.container_logs = "startup error"
+        self.assertEqual(self.rt.logs_tail(cr.JD2_NAME), "startup error")
+        self.fake.containers[cr.JD2_NAME]["labels"] = {}
+        with self.assertRaises(cr.ContainerError):
+            self.rt.logs_tail(cr.JD2_NAME)
 
     def test_logs_tail_refuses_unlabelled_container_without_reading(self):
         self.fake.add_foreign("qnapdl-browser")
