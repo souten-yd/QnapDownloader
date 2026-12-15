@@ -269,6 +269,22 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(steps["api_config"], "skipped")
         self.assertEqual(steps["done"], "done")
 
+    def test_placed_installer_is_reused_with_changed_pin_only_if_unchanged(self):
+        manager = self.manager()
+        self.assertEqual(manager._s_jd2_fetch()[0], "done")
+        self.assertEqual(len(self.fetched), 1)
+        # Simulate a previously verified release not matching the current pin.
+        self.manifest["jd2"]["sha256"] = "0" * 64
+        self.manifest["jd2"]["size"] += 1
+        again = self.manager()
+        self.assertEqual(again._s_jd2_fetch()[0], "skipped")
+        self.assertEqual(len(self.fetched), 1)
+        again.jar.write_bytes(b"tampered")
+        # The original verified state is not a bypass for changed bytes.
+        with self.assertRaises(es.components.DownloadError):
+            again._s_jd2_fetch()
+        self.assertEqual(len(self.fetched), 2)
+
     def test_resume_after_partial_failure_reuses_verified_download(self):
         manager = self.manager()
         calls = {"n": 0}
