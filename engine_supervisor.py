@@ -170,6 +170,9 @@ class EngineManager:
         self._machine = machine
         self._disk_usage = disk_usage
         self._lock = threading.RLock()
+        # Single owner of engine lifecycle transitions (not status reads).
+        self._lifecycle = threading.RLock()
+        self._setup_supervise = False
         self._packagizer_checked = False   # Packagizer folder rules checked for this engine run
         self._ring = deque(maxlen=RING_LINES)
         self._ring_lock = threading.Lock()
@@ -629,6 +632,29 @@ class EngineManager:
         self.log("[hub] JD2コンテナを起動しました (%s, 保存先 %s -> /downloads)" % (
             container_runtime.JD2_NAME, mounted))
 
+    def _log_container_exit(self):
+        if self.mode != MODE_CONTAINER:
+            return None
+        try:
+            info = self.runtime.container_state(container_runtime.JD2_NAME)
+            if not info["exists"] or not info["managed"] or info["running"]:
+                return None
+            code = info.get("exit_code")
+            detail = "exit=%s / OOM=%s / state=%s" % (
+                code, info.get("oom", False), info.get("status"))
+            if info.get("error"):
+                detail += " / " + scrub(info["error"])
+            self.log("[hub] JD2終了診断: " + detail)
+            try:
+                for line in self.runtime.logs_tail(container_runtime.JD2_NAME).splitlines()[-25:]:
+                    self.log("[jd2] " + scrub(re.sub(r"(https?://[^\s?#]+)\?[^\s]+", r"\1?***", line)))
+            except container_runtime.ContainerError:
+                self.log("[hub] JD2標準出力を取得できませんでした")
+            return info
+        except container_runtime.ContainerError as error:
+            self.log("[hub] JD2終了診断を取得できません: %s" % error)
+            return None
+
     def _terminate_container(self):
         try:
             stopped = self.runtime.stop(container_runtime.JD2_NAME)
@@ -794,43 +820,49 @@ class EngineManager:
         return True
 
     def start(self):
-        if not self.installed:
-            raise EngineError("エンジンが導入されていません。初期設定を実行してください")
-        with self._lock:
-            if self._setup_active:
-                raise EngineError("初期設定の実行中です")
-            if self._alive():
-                raise EngineError("エンジンはすでに起動しています")
-            self._error = None
-            self._want_running = True
-            self._stop_evt.clear()
-            self._restart_times.clear()
-        try:
-            self._launch_process()
-        except Exception:
-            self._want_running = False
-            raise
-        self._begin_supervision()
+        with self._lifecycle:
+            if not self.installed:
+                raise EngineError("エンジンが導入されていません。初期設定を実行してください")
+            with self._lock:
+                if self._setup_active:
+                    raise EngineError("初期設定の実行中です")
+                if self._alive():
+                    raise EngineError("エンジンはすでに起動しています")
+                self._stop_evt.set()
+                self._error = None
+                self._want_running = True
+                self._restart_times.clear()
+            try:
+                self._launch_process()
+            except Exception:
+                self._want_running = False
+                raise
+            self._begin_supervision()
 
     def _begin_supervision(self):
-        with self._lock:
+        with self._lifecycle, self._lock:
+            if self._setup_active:
+                raise EngineError("初期設定の実行中です")
+            self._stop_evt.set()
+            # A new generation never clears the old thread's cancellation.
+            stop = threading.Event()
+            self._stop_evt = stop
             self._packagizer_checked = False
             self._want_running = True
-            self._stop_evt.clear()
-            thread = threading.Thread(target=self._supervise, daemon=True)
+            thread = threading.Thread(target=self._supervise, args=(stop,), daemon=True)
             self._supervisor = thread
-        thread.start()
+            thread.start()
+
+    def _stop_locked(self):
+        self._want_running = False
+        self._stop_evt.set()
+        return self._terminate()
 
     def stop(self):
-        with self._lock:
-            self._want_running = False
-            self._stop_evt.set()
-            supervisor = self._supervisor
-        try:
-            result = self._terminate()
-        finally:
-            if supervisor is not None and supervisor is not threading.current_thread():
-                supervisor.join(timeout=10)
+        with self._lifecycle:
+            if self._setup_active:
+                raise EngineError("初期設定の実行中です")
+            result = self._stop_locked()
         return {"stopped": True, "signalled": result}
 
     def set_autostart(self, enabled):
@@ -839,7 +871,8 @@ class EngineManager:
         self._update_state(autostart=enabled)
         return enabled
 
-    def _wait_exit(self, timeout):
+    def _wait_exit(self, timeout, stop=None):
+        stop = self._stop_evt if stop is None else stop
         popen = self._popen
         if popen is not None:
             try:
@@ -847,33 +880,58 @@ class EngineManager:
             except subprocess.TimeoutExpired:
                 return False
             return True
-        self._stop_evt.wait(timeout)
+        stop.wait(timeout)
         return not self._alive()
 
-    def _supervise(self):
+    def _supervise(self, stop=None):
+        stop = self._stop_evt if stop is None else stop
         started = self._now()
-        while not self._stop_evt.is_set():
-            exited = self._wait_exit(3.0 if not self._ready else 5.0)
-            if self._stop_evt.is_set():
+        while not stop.is_set():
+            exited = self._wait_exit(3.0 if not self._ready else 5.0, stop)
+            delay = None
+            with self._lifecycle:
+                if stop.is_set() or stop is not self._stop_evt or self._setup_active:
+                    return
+                if exited or not self._alive():
+                    self.log("[hub] エンジンが終了しました")
+                    self._log_container_exit()
+                    self._clear_process()
+                    if not (self._want_running and self.autostart):
+                        self._error = "エンジンが停止しました（自動再起動は無効）"
+                        return
+                    now = self._now()
+                    while self._restart_times and now - self._restart_times[0] > RESTART_WINDOW:
+                        self._restart_times.popleft()
+                    if len(self._restart_times) >= RESTART_MAX:
+                        self._error = "エンジンが短時間に繰り返し終了したため再起動を止めました"
+                        self._want_running = False
+                        return
+                    delay = BACKOFF[min(len(self._restart_times), len(BACKOFF) - 1)]
+                    self._restart_times.append(now)
+                    self._restart_count += 1
+                    self.log("[hub] %d秒後に再起動します" % delay)
+                else:
+                    if self._ready and not self._packagizer_checked:
+                        self.check_packagizer()
+                    if self._ready:
+                        self.auto_sweep()
+                        self.auto_start_waiting()
+                        self.auto_clear_missing_downloads()
+                    if not self._ready:
+                        try:
+                            revision = self.adapter.core_revision()
+                            with self._lock:
+                                self._ready = True
+                                self._core_revision = str(revision)
+                        except jd2_local.LocalUnavailable:
+                            if self._now() - started > READY_TIMEOUT and not self._error:
+                                self._error = "エンジンの起動確認がタイムアウトしました。RAMログを確認してください"
+            if delay is None:
+                continue
+            if stop.wait(delay):
                 return
-            if exited or not self._alive():
-                self.log("[hub] エンジンが終了しました")
-                self._clear_process()
-                if not (self._want_running and self.autostart):
-                    self._error = "エンジンが停止しました（自動再起動は無効）"
-                    return
-                now = self._now()
-                while self._restart_times and now - self._restart_times[0] > RESTART_WINDOW:
-                    self._restart_times.popleft()
-                if len(self._restart_times) >= RESTART_MAX:
-                    self._error = "エンジンが短時間に繰り返し終了したため再起動を止めました"
-                    self._want_running = False
-                    return
-                delay = BACKOFF[min(len(self._restart_times), len(BACKOFF) - 1)]
-                self._restart_times.append(now)
-                self._restart_count += 1
-                self.log("[hub] %d秒後に再起動します" % delay)
-                if self._stop_evt.wait(delay):
+            with self._lifecycle:
+                if stop.is_set() or stop is not self._stop_evt or self._setup_active:
                     return
                 try:
                     self._launch_process()
@@ -882,22 +940,6 @@ class EngineManager:
                     self._want_running = False
                     return
                 started = self._now()
-                continue
-            if self._ready and not self._packagizer_checked:
-                self.check_packagizer()       # once per engine run (no periodic sweep: v0.1.49)
-            if self._ready:
-                self.auto_sweep()
-                self.auto_start_waiting()
-                self.auto_clear_missing_downloads()
-            if not self._ready:
-                try:
-                    revision = self.adapter.core_revision()
-                    with self._lock:
-                        self._ready = True
-                        self._core_revision = str(revision)
-                except jd2_local.LocalUnavailable:
-                    if self._now() - started > READY_TIMEOUT and not self._error:
-                        self._error = "エンジンの起動確認がタイムアウトしました。RAMログを確認してください"
 
     def check_packagizer(self):
         """Once per engine run: disable Packagizer rules that save into per-package folders
@@ -1066,22 +1108,24 @@ class EngineManager:
         return requested
 
     def _begin_setup(self, requested):
-        with self._lock:
+        with self._lifecycle:
             if self._setup_active:
                 raise SetupBusy("初期設定はすでに実行中です")
-        mode = self.resolve_mode(requested)
-        # Migration: a running native engine is stopped by the container setup.
-        migrating = mode == MODE_CONTAINER and self._pid is not None
-        alive = self._alive()
-        with self._lock:
-            if self._setup_active:
-                raise SetupBusy("初期設定はすでに実行中です")
+            mode = self.resolve_mode(requested)
+            migrating = mode == MODE_CONTAINER and self._pid is not None
+            alive = self._alive()
             if alive and not migrating:
                 raise EngineError("エンジンを停止してから再実行してください")
-            self._setup_active = True
-            self._setup_mode = mode
-            self._error = None
-        return mode
+            # Even a supervisor sleeping in backoff must not relaunch during setup.
+            self._want_running = False
+            self._stop_evt.set()
+            self._restart_times.clear()
+            self._setup_supervise = False
+            with self._lock:
+                self._setup_active = True
+                self._setup_mode = mode
+                self._error = None
+            return mode
 
     def start_setup(self, mode=None):
         self._begin_setup(mode)
@@ -1093,12 +1137,16 @@ class EngineManager:
         self._setup_thread()
 
     def _setup_thread(self):
+        success = False
         try:
-            self._execute_setup()
+            success = self._execute_setup()
         finally:
-            with self._lock:
-                self._setup_active = False
-                self._setup_mode = None
+            with self._lifecycle:
+                with self._lock:
+                    self._setup_active = False
+                    self._setup_mode = None
+                if success and self._setup_supervise:
+                    self._begin_supervision()
 
     def _execute_setup(self):
         mode = self._setup_mode or MODE_NATIVE
@@ -1132,6 +1180,7 @@ class EngineManager:
                 # First completion enables autostart (can be switched off).
                 self._update_state(setup_complete=True, autostart=True, mode=mode)
             self._step("done", "done", "初期設定が完了しました")
+            return True
         except Exception as error:
             if isinstance(error, (SetupFailure, components.DownloadError,
                                   components.ExtractError, jd2_local.LocalUnavailable,
@@ -1177,7 +1226,8 @@ class EngineManager:
         if self._pid is None:
             return "skipped", "停止が必要な内蔵エンジンはありません"
         self.log("[hub] 移行のため内蔵エンジンを停止します（単一ライター保証）")
-        self.stop()
+        with self._lifecycle:
+            self._stop_locked()
         if self._pid is not None or self._alive():
             raise SetupFailure("内蔵エンジンを停止できないため移行を中止しました")
         return "done", "内蔵エンジンを停止しました（engine/jd2のデータはそのまま使います）"
@@ -1376,15 +1426,21 @@ class EngineManager:
                     self._sleep(2.0)
             if self._alive():
                 self._terminate()
+                raise SetupFailure("JD2の起動または更新が時間内に完了しませんでした。ログを確認してください")
             else:
+                info = self._log_container_exit()
                 self._clear_process()
-        raise SetupFailure("初回起動・公式アップデートが%d回では完了しませんでした" % MAX_FIRST_RUNS)
+                if info and (info.get("oom") or info.get("exit_code") not in (0, None)):
+                    raise SetupFailure("JD2が異常終了しました（exit=%s / OOM=%s）。ログを確認してください" %
+                                       (info.get("exit_code"), info.get("oom", False)))
+        raise SetupFailure("初回起動・公式アップデートが%d回では完了しませんでした。JD2終了診断を確認してください" % MAX_FIRST_RUNS)
 
     def _s_resident(self):
         if not self._alive():
             self._launch_process()
-        self._begin_supervision()
-        return "done", "エンジンをHubの監視下に置きました"
+        # The first-run/verify/preset sequence owns JD2 until setup succeeds.
+        self._setup_supervise = True
+        return "done", "初期設定の完了後にHubの監視を開始します"
 
     def _s_verify(self):
         revision = self.adapter.core_revision()
