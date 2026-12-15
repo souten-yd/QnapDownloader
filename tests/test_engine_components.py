@@ -55,8 +55,8 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(java["dirname"], "jdk-21.0.13+9-jre")
         jd2 = ec.COMPONENTS["jd2"]
         self.assertEqual(jd2["url"], "https://installer.jdownloader.org/JDownloader.jar")
-        self.assertEqual(jd2["sha256"], "388a1d028e65cbc63933a778ddbc9267c14e7e7858389ce31a10be7308adeb40")
-        self.assertEqual(jd2["size"], 5189769)
+        self.assertEqual(jd2["sha256"], "b288c25b308e29aa203a8b1ccd5ae50ab00752a628d86c79087864aaf7d33a0d")
+        self.assertEqual(jd2["size"], 5318309)
         for item in ec.COMPONENTS.values():
             self.assertTrue(item["url"].startswith("https://"))
         self.assertEqual(ec.MIN_FREE_BYTES, 400 * 1024 * 1024)
@@ -126,6 +126,97 @@ class FetchTests(unittest.TestCase):
             ec.check_disk_free(self.temp.name, usage=lambda p: Usage())
         Usage.free = ec.MIN_FREE_BYTES
         self.assertEqual(ec.check_disk_free(self.temp.name, usage=lambda p: Usage()), ec.MIN_FREE_BYTES)
+
+
+
+class RefreshTests(unittest.TestCase):
+    setUp = FetchTests.setUp
+    leftovers = FetchTests.leftovers
+    def jd2(self, data):
+        return component(data, url=ec.JD2_INSTALLER_URL,
+                         refresh_official_metadata=True)
+
+    def metadata(self, data, size=None, sha=None):
+        size = format(len(data) if size is None else size, ",").replace(",", ".")
+        sha = sha or hashlib.sha256(data).hexdigest()
+        body = ("<p>Download <a>JDownloader.jar</a> (<code>" + size +
+                " bytes|SHA256:" + sha + "</code>)</p>").encode()
+        return FakeResponse(body, url=ec.JD2_METADATA_URL)
+
+    def fetch(self, pin, responses):
+        class SequenceOpener:
+            def __init__(self):
+                self.urls = []
+
+            def open(self, request, timeout=None):
+                self.urls.append(request.full_url)
+                if not responses:
+                    raise AssertionError("unexpected request")
+                return responses.pop(0)
+
+        opener = SequenceOpener()
+        result = ec.fetch_verified(pin, self.dir, opener=opener)
+        self.assertFalse(responses)
+        return Path(result), opener.urls
+
+    def test_updated_size_and_hash_are_accepted(self):
+        old, new = b"old", b"new release" * 1000
+        pin = self.jd2(old)
+        path, urls = self.fetch(pin, [
+            FakeResponse(new, length=len(new)), self.metadata(new),
+            FakeResponse(new)])
+        self.assertEqual(path.read_bytes(), new)
+        self.assertEqual(urls, [ec.JD2_INSTALLER_URL, ec.JD2_METADATA_URL,
+                                ec.JD2_INSTALLER_URL])
+        self.assertEqual(pin["size"], len(old))
+        self.assertEqual(self.leftovers(), ["x.bin.verified"])
+
+    def test_same_size_changed_hash(self):
+        old, new = b"old", b"new"
+        path, _ = self.fetch(self.jd2(old), [
+            FakeResponse(new), self.metadata(new), FakeResponse(new)])
+        self.assertEqual(path.read_bytes(), new)
+
+    def test_pinned_success_does_not_need_support_page(self):
+        data = b"known"
+        _, urls = self.fetch(self.jd2(data), [FakeResponse(data)])
+        self.assertEqual(urls, [ec.JD2_INSTALLER_URL])
+
+    def test_release_changes_again_between_metadata_and_download(self):
+        old, middle, new = b"old", b"middle", b"newest release"
+        path, _ = self.fetch(self.jd2(old), [
+            FakeResponse(middle), self.metadata(middle), FakeResponse(new),
+            self.metadata(new), FakeResponse(new)])
+        self.assertEqual(path.read_bytes(), new)
+
+    def test_tampered_file_rejected_even_after_metadata_refresh(self):
+        old, new = b"old", b"new release"
+        with self.assertRaises(ec.DownloadError):
+            self.fetch(self.jd2(old), [FakeResponse(new), self.metadata(new),
+                                       FakeResponse(b"x" * len(new)), self.metadata(new)])
+        self.assertEqual(self.leftovers(), [])
+
+    def test_missing_ambiguous_oversized_or_untrusted_metadata_rejected(self):
+        old, new = b"old", b"new release"
+        first = self.metadata(new)
+        second = self.metadata(b"another")
+        for response in [
+                FakeResponse(b"not metadata", url=ec.JD2_METADATA_URL),
+                FakeResponse(first.read() + second.read(), url=ec.JD2_METADATA_URL),
+                self.metadata(new, size=ec.JD2_MAX_BYTES + 1),
+                FakeResponse(b"x" * (ec.JD2_METADATA_MAX_BYTES + 1), url=ec.JD2_METADATA_URL),
+                FakeResponse(b"metadata", url="https://evil.test/")]:
+            with self.subTest(response=response):
+                with self.assertRaises(ec.DownloadError):
+                    self.fetch(self.jd2(old), [FakeResponse(new), response])
+                self.assertEqual(self.leftovers(), [])
+
+    def test_java_cannot_use_metadata_refresh(self):
+        old, new = b"old", b"new release"
+        with self.assertRaises(ec.DownloadError):
+            self.fetch(component(old, refresh_official_metadata=True),
+                       [FakeResponse(new)])
+        self.assertEqual(self.leftovers(), [])
 
 
 def make_tar(path, entries):
